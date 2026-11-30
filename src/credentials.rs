@@ -121,6 +121,9 @@ pub fn load() -> Result<CredentialSet> {
     if set.claude.is_none() {
         set.claude = load_claude_code_cred(set.db_path.as_deref());
     }
+    if set.glm.is_none() {
+        set.glm = load_ccu_glm_cred(set.db_path.as_deref());
+    }
     apply_env_overrides(&mut set);
     Ok(set)
 }
@@ -603,6 +606,140 @@ fn load_claude_code_profiles_from_home(home: &Path) -> Vec<ClaudeProfile> {
         },
     );
     out
+}
+
+fn load_ccu_glm_cred(omp_db: Option<&Path>) -> Option<StoredCred> {
+    for home in candidate_homes(omp_db) {
+        if let Some(cred) = load_ccu_glm_cred_from_home(&home) {
+            return Some(cred);
+        }
+    }
+    None
+}
+
+/// 当 omp 未保存 `zhipu-coding-plan` 时，只读兜底复用 Claude Code / CCU 槽位
+/// (`~/.claude-profiles/<slot>/{api,gateway}.env`) 或 `~/.claude/settings.json` 中的智谱 API key。
+/// 不填充 `set.claude`，避免重复挂出一张 Claude 卡片。
+fn load_ccu_glm_cred_from_home(home: &Path) -> Option<StoredCred> {
+    let root = home.join(".claude-profiles");
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        let current = std::fs::read_to_string(root.join(".current"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut slots: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if !path.is_dir() {
+                    return None;
+                }
+                let slot = path.file_name()?.to_str()?.to_string();
+                if slot.starts_with('.') {
+                    return None;
+                }
+                Some((slot, path))
+            })
+            .collect();
+        slots.sort_by(|(a, _), (b, _)| {
+            let a_cur = current.as_deref() == Some(a.as_str());
+            let b_cur = current.as_deref() == Some(b.as_str());
+            b_cur
+                .cmp(&a_cur)
+                .then_with(|| match (a.parse::<u32>(), b.parse::<u32>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    _ => a.cmp(b),
+                })
+        });
+        for (_, slot_dir) in slots {
+            for filename in ["api.env", "gateway.env"] {
+                let env_path = slot_dir.join(filename);
+                if let Some(cred) = load_zhipu_key_from_env_file(&env_path) {
+                    return Some(cred);
+                }
+            }
+        }
+    }
+    load_zhipu_key_from_claude_settings(&home.join(".claude").join("settings.json"))
+}
+
+fn load_zhipu_key_from_env_file(path: &Path) -> Option<StoredCred> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let vars = parse_shell_env(&text);
+    let base_url = vars.get("ANTHROPIC_BASE_URL")?.as_str();
+    if !is_zhipu_base_url(base_url) {
+        return None;
+    }
+    let token = vars
+        .get("ANTHROPIC_AUTH_TOKEN")
+        .or_else(|| vars.get("ANTHROPIC_API_KEY"))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(api_key_cred(token))
+}
+
+fn load_zhipu_key_from_claude_settings(path: &Path) -> Option<StoredCred> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let root: Value = serde_json::from_str(&raw).ok()?;
+    let env = root.get("env")?;
+    let base_url = first_string(env, &["ANTHROPIC_BASE_URL"])?;
+    if !is_zhipu_base_url(&base_url) {
+        return None;
+    }
+    let token = first_string(env, &["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"])?;
+    Some(api_key_cred(&token))
+}
+
+fn parse_shell_env(text: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+            .unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val = value.trim();
+        let unquoted = if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        map.insert(key.to_string(), unquoted.trim().to_string());
+    }
+    map
+}
+
+fn is_zhipu_base_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host = authority
+        .split('@')
+        .next_back()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "bigmodel.cn" || host.ends_with(".bigmodel.cn") || host == "api.z.ai"
 }
 
 fn claude_code_plan(oauth: &Value) -> Option<String> {
@@ -1375,6 +1512,63 @@ mod tests {
         assert_eq!(cred.identity.as_deref(), Some("ht9989@gmail.com"));
         assert_eq!(cred.kind.as_deref(), Some("claude_code_oauth"));
         assert_eq!(cred.oauth_account, None);
+        Ok(())
+    }
+
+    #[test]
+    fn ccu_zhipu_api_env_provides_glm_fallback_without_creating_claude_card() -> Result<()> {
+        let home = std::env::temp_dir().join(format!(
+            "cq-ccu-glm-home-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let profiles = home.join(".claude-profiles");
+        std::fs::create_dir_all(profiles.join("1"))?;
+        std::fs::create_dir_all(profiles.join("2"))?;
+        std::fs::create_dir_all(profiles.join("3"))?;
+        std::fs::write(profiles.join(".current"), "2\n")?;
+        std::fs::write(
+            profiles.join("1").join("api.env"),
+            "ANTHROPIC_BASE_URL=\"https://open.bigmodel.cn/api/anthropic\"\nANTHROPIC_AUTH_TOKEN=\"slot1-key\"\n",
+        )?;
+        std::fs::write(
+            profiles.join("2").join("api.env"),
+            "# active slot\nexport ANTHROPIC_BASE_URL='https://open.bigmodel.cn/api/anthropic'\nexport ANTHROPIC_AUTH_TOKEN='slot2-key'\n",
+        )?;
+        std::fs::write(
+            profiles.join("3").join("api.env"),
+            "ANTHROPIC_BASE_URL=\"https://relay.example.com/api\"\nANTHROPIC_AUTH_TOKEN=\"other-key\"\n",
+        )?;
+
+        // CCU api.env 槽位不能冒充 Claude 官方 OAuth 凭据。
+        assert!(load_claude_code_profiles_from_home(&home).is_empty());
+        assert!(load_claude_code_cred_from_home(&home).is_none());
+
+        // 优先取当前激活槽位 2 的智谱 key。
+        let active = load_ccu_glm_cred_from_home(&home).expect("active slot glm key loaded");
+        assert_eq!(active.access.as_deref(), Some("slot2-key"));
+        assert_eq!(active.kind.as_deref(), Some("api_key"));
+
+        // 当前槽位指向非智谱代理时，应回退到其余智谱槽位（槽位 1），而不是误读非智谱 key。
+        std::fs::write(profiles.join(".current"), "3\n")?;
+        std::fs::remove_dir_all(profiles.join("2"))?;
+        let fallback = load_ccu_glm_cred_from_home(&home).expect("slot 1 glm key loaded");
+        assert_eq!(fallback.access.as_deref(), Some("slot1-key"));
+
+        // 所有智谱槽位都移除后，不误读非智谱代理的 key；但 settings.json 里的智谱 env 仍可兜底。
+        std::fs::remove_dir_all(profiles.join("1"))?;
+        assert!(load_ccu_glm_cred_from_home(&home).is_none());
+
+        std::fs::create_dir_all(home.join(".claude"))?;
+        std::fs::write(
+            home.join(".claude").join("settings.json"),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://bigmodel.cn/api/anthropic","ANTHROPIC_AUTH_TOKEN":"settings-glm-key"}}"#,
+        )?;
+        let from_settings =
+            load_ccu_glm_cred_from_home(&home).expect("settings.json glm key loaded");
+        assert_eq!(from_settings.access.as_deref(), Some("settings-glm-key"));
+
+        let _ = std::fs::remove_dir_all(&home);
         Ok(())
     }
 

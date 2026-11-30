@@ -278,15 +278,18 @@ fn parse_file(path: &Path) -> Vec<UsageEvent> {
             .filter(|message| message.is_object())
             .unwrap_or(&row);
         let model_raw = message.get("model").and_then(Value::as_str);
-        let is_claude_native = message.get("provider").is_none()
+        let is_claude_code_assistant = message.get("provider").is_none()
             && (row.get("type").and_then(Value::as_str) == Some("assistant")
-                || message.get("role").and_then(Value::as_str) == Some("assistant"))
-            && model_raw.is_some_and(|m| m.starts_with("claude-"));
+                || message.get("role").and_then(Value::as_str) == Some("assistant"));
+        let inferred_claude_code_provider = is_claude_code_assistant
+            .then_some(model_raw)
+            .flatten()
+            .and_then(provider_from_claude_code_model);
         let Some(provider) = message
             .get("provider")
             .and_then(Value::as_str)
             .and_then(provider_id)
-            .or_else(|| is_claude_native.then_some(ProviderId::Claude))
+            .or(inferred_claude_code_provider)
         else {
             continue;
         };
@@ -329,7 +332,7 @@ fn parse_file(path: &Path) -> Vec<UsageEvent> {
             model,
             total_tokens: total,
         };
-        if is_claude_native {
+        if inferred_claude_code_provider.is_some() {
             if let Some(msg_id) = message
                 .get("id")
                 .and_then(Value::as_str)
@@ -359,6 +362,18 @@ fn parse_timestamp(raw: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(raw)
         .ok()
         .map(|dt| dt.with_timezone(&chrono::Utc).timestamp())
+}
+
+/// Claude Code 原生会话 JSONL 不带 `provider` 字段，仅按模型名前缀归属到对应平台卡片。
+fn provider_from_claude_code_model(model: &str) -> Option<ProviderId> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("claude-") {
+        Some(ProviderId::Claude)
+    } else if lower.starts_with("glm-") {
+        Some(ProviderId::Glm)
+    } else {
+        None
+    }
 }
 
 /// OMP 凭据库里的 provider 名映射到卡片平台；未识别的不计。
@@ -580,5 +595,78 @@ mod tests {
         assert_eq!(events[0].provider, ProviderId::Claude);
         assert_eq!(events[0].model, "claude-sonnet-4-5-20250929");
         assert_eq!(events[0].total_tokens, 650);
+    }
+
+    #[test]
+    fn parse_file_maps_claude_code_glm_jsonl_and_dedupes_message_id() {
+        let dir = std::env::temp_dir().join(format!("cq-claude-glm-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = write_session(
+            &dir,
+            "claude-glm.jsonl",
+            &[
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": "2026-11-24T01:20:39.592Z",
+                    "message": {
+                        "id": "msg_20261124092007319d859af9fa4ae3",
+                        "role": "assistant",
+                        "model": "glm-5.4",
+                        "usage": {
+                            "input_tokens": 4855,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 256512,
+                            "output_tokens": 1000
+                        }
+                    }
+                })
+                .to_string(),
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": "2026-11-24T01:20:45.172Z",
+                    "message": {
+                        "id": "msg_20261124092007319d859af9fa4ae3",
+                        "role": "assistant",
+                        "model": "glm-5.4",
+                        "usage": {
+                            "input_tokens": 4855,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 256512,
+                            "output_tokens": 2402
+                        }
+                    }
+                })
+                .to_string(),
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": "2026-11-24T01:21:05.317Z",
+                    "message": {
+                        "id": "msg_202611240920470175eef49e284ae7",
+                        "role": "assistant",
+                        "model": "glm-5.4[1m]",
+                        "usage": {
+                            "input_tokens": 3354,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 261312,
+                            "output_tokens": 1139
+                        }
+                    }
+                })
+                .to_string(),
+            ],
+        );
+        let events = parse_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            events.len(),
+            2,
+            "同 message.id 流式分片应去重，不同消息保留"
+        );
+        assert_eq!(events[0].provider, ProviderId::Glm);
+        assert_eq!(events[0].model, "glm-5.4");
+        assert_eq!(events[0].total_tokens, 4855 + 256512 + 2402);
+        assert_eq!(events[1].provider, ProviderId::Glm);
+        assert_eq!(events[1].model, "glm-5.4[1m]");
+        assert_eq!(events[1].total_tokens, 3354 + 261312 + 1139);
     }
 }

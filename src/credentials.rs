@@ -173,6 +173,20 @@ pub fn omp_sessions_root() -> Option<PathBuf> {
     find_omp_db().and_then(|db| db.parent().map(|dir| dir.join("sessions")))
 }
 
+/// Pi 默认会话目录在本机用户目录下；自定义目录只从环境变量读取，不启动 Pi 或 WSL。
+pub(crate) fn pi_sessions_root() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("CODING_QUOTA_PI_SESSIONS").filter(|s| !s.is_empty()) {
+        return Some(root.into());
+    }
+    if let Some(agent) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(agent).join("sessions"));
+    }
+    local_homes()
+        .into_iter()
+        .map(|home| home.join(".pi/agent/sessions"))
+        .find(|root| root.is_dir())
+}
+
 /// Claude Code 会话日志目录列表（`~/.claude/projects`），供本地 Token 统计只读扫描。
 pub fn claude_projects_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();

@@ -1,4 +1,4 @@
-//! 本机 OMP、Claude Code 与 Antigravity 桌面客户端的 token 用量。
+//! 本机 OMP、Pi、Claude Code 与 Antigravity 桌面客户端的 token 用量。
 //!
 //! 按模型调用聚合成当日（北京时间 0 点清零）/ 近 7 天 / 30 天与本机累计。
 //! 「本机累计」只是当前设备仍保留的日志合计，不等于服务端账号累计。
@@ -8,13 +8,14 @@
 use crate::credentials;
 use crate::model::{ProviderId, UsageModel, UsageRow};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 mod agy;
+mod pi;
 
 /// 聚合结果的保鲜间隔：与挂件刷新节奏一致，避免每轮都重扫目录。
 const REFRESH_INTERVAL: Duration = Duration::from_secs(120);
@@ -27,19 +28,78 @@ struct UsageEvent {
     total_tokens: u64,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Session,
+    Pi,
+    Antigravity,
+}
+
 /// 文件级缓存键：任一维度变化才重新解析。
 #[derive(Clone, PartialEq)]
 struct FileKey {
+    source: Source,
     mtime: SystemTime,
     size: u64,
     /// SQLite 的新调用可能仍在 WAL，主数据库的 mtime/size 此时不会变化。
     wal: Option<(SystemTime, u64)>,
 }
 
+/// OMP 导入及 Pi 分支都会保留原始条目 ID 和消息时间；provider/model 可能被改名。
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SessionEntryKey {
+    id: Box<str>,
+    timestamp_ms: i64,
+}
+
+impl SessionEntryKey {
+    fn new(id: Option<&str>, timestamp_ms: i64) -> Option<Self> {
+        Some(Self {
+            id: id.filter(|id| !id.is_empty())?.into(),
+            timestamp_ms,
+        })
+    }
+}
+
+#[derive(Default)]
+struct SessionUsage {
+    events: Vec<UsageEvent>,
+    omp_entries: Vec<SessionEntryKey>,
+}
+
+enum FileUsage {
+    Session(SessionUsage),
+    Pi(Vec<pi::Record>),
+    Antigravity(Vec<UsageEvent>),
+}
+
+impl FileUsage {
+    fn non_pi_events(&self) -> &[UsageEvent] {
+        match self {
+            Self::Session(session) => &session.events,
+            Self::Pi(_) => &[],
+            Self::Antigravity(events) => events,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Store {
-    files: HashMap<PathBuf, (FileKey, Vec<UsageEvent>)>,
+    files: HashMap<PathBuf, (FileKey, FileUsage)>,
+    pi_events: Vec<UsageEvent>,
     scanned_at: Option<Instant>,
+}
+
+impl Store {
+    fn events_for(&self, provider: ProviderId) -> Vec<UsageEvent> {
+        self.files
+            .values()
+            .flat_map(|(_, usage)| usage.non_pi_events())
+            .chain(&self.pi_events)
+            .filter(|event| event.provider == provider)
+            .cloned()
+            .collect()
+    }
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
@@ -64,15 +124,7 @@ fn rows_for(provider: ProviderId) -> Vec<UsageRow> {
     let events: Vec<UsageEvent> = guard
         .as_ref()
         .and_then(|guard| guard.as_ref())
-        .map(|store| {
-            store
-                .files
-                .values()
-                .flat_map(|(_, events)| events.iter())
-                .filter(|event| event.provider == provider)
-                .cloned()
-                .collect()
-        })
+        .map(|store| store.events_for(provider))
         .unwrap_or_default();
     if provider == ProviderId::Antigravity {
         let (gemini, claude_gpt): (Vec<UsageEvent>, Vec<UsageEvent>) =
@@ -123,8 +175,9 @@ fn aggregate_at(events: Vec<UsageEvent>, now: i64) -> Vec<UsageRow> {
     for event in events {
         for (index, (_, _, cutoff)) in buckets.iter().enumerate() {
             if event.timestamp >= *cutoff {
-                totals[index] += event.total_tokens;
-                *models[index].entry(event.model.clone()).or_default() += event.total_tokens;
+                totals[index] = totals[index].saturating_add(event.total_tokens);
+                let model_total = models[index].entry(event.model.clone()).or_default();
+                *model_total = model_total.saturating_add(event.total_tokens);
             }
         }
     }
@@ -181,35 +234,43 @@ fn refresh_if_stale() {
             roots.push(root);
         }
     }
+    let pi_root = credentials::pi_sessions_root();
     let agy_root = credentials::antigravity_conversations_root();
-    scan_roots(&mut store, &roots, agy_root.as_deref());
+    scan_roots(&mut store, &roots, pi_root.as_deref(), agy_root.as_deref());
     store.scanned_at = Some(Instant::now());
     *guard = Some(store);
 }
 
-/// 增量扫描：JSONL 与原生 SQLite 各自解析，未变的事件直接复用，避免反复累加。
-fn scan_roots(store: &mut Store, roots: &[PathBuf], agy_root: Option<&Path>) {
-    let mut current: Vec<PathBuf> = Vec::new();
+/// 按来源解析增量文件；缓存复用的是每个文件的原始统计，不会每轮累加。
+fn scan_roots(
+    store: &mut Store,
+    roots: &[PathBuf],
+    pi_root: Option<&Path>,
+    agy_root: Option<&Path>,
+) {
+    let mut current = HashMap::new();
     for root in roots {
-        collect_jsonl(root, &mut current);
+        collect_jsonl(root, Source::Session, &mut current);
+    }
+    if let Some(root) = pi_root {
+        collect_jsonl(root, Source::Pi, &mut current);
     }
     if let Some(root) = agy_root {
         if let Ok(entries) = std::fs::read_dir(root) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().is_some_and(|ext| ext == "db") && path.is_file() {
-                    current.push(path);
+                    current.insert(path, Source::Antigravity);
                 }
             }
         }
     }
     let mut next = HashMap::new();
-    for path in current {
+    for (path, source) in current {
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
-        let native = path.extension().is_some_and(|ext| ext == "db");
-        let wal = native
+        let wal = (source == Source::Antigravity)
             .then(|| {
                 let mut wal = path.as_os_str().to_os_string();
                 wal.push("-wal");
@@ -218,53 +279,97 @@ fn scan_roots(store: &mut Store, roots: &[PathBuf], agy_root: Option<&Path>) {
             })
             .flatten();
         let key = FileKey {
+            source,
             mtime: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             size: meta.len(),
             wal,
         };
-        let previous = store.files.remove(&path);
+        let previous = store
+            .files
+            .remove(&path)
+            .filter(|(old, _)| old.source == source);
         if previous.as_ref().is_some_and(|(old, _)| *old == key) {
             next.insert(path, previous.unwrap());
             continue;
         }
-        let events = if native {
-            agy::read_database(&path)
-        } else {
-            Some(parse_file(&path))
+        let usage = match source {
+            Source::Session => parse_file(&path).map(FileUsage::Session),
+            Source::Pi => pi::read_file(&path).ok().map(FileUsage::Pi),
+            Source::Antigravity => agy::read_database(&path).map(FileUsage::Antigravity),
         };
-        if let Some(events) = events {
-            next.insert(path, (key, events));
+        if let Some(usage) = usage {
+            next.insert(path, (key, usage));
         } else if let Some(previous) = previous {
-            // 正在建表/被锁定时保留上次有效统计，且不记录新 key，后续继续重读。
+            // 数据库锁定或文件暂不可读：保留上次有效统计，下轮仍重试。
             next.insert(path, previous);
         }
     }
+    store.pi_events = dedup_pi_events(&next);
     store.files = next;
 }
 
-fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
+fn dedup_pi_events(files: &HashMap<PathBuf, (FileKey, FileUsage)>) -> Vec<UsageEvent> {
+    let mut pi_files: Vec<_> = files
+        .iter()
+        .filter_map(|(path, (_, usage))| match usage {
+            FileUsage::Pi(records) if !records.is_empty() => Some((path, records)),
+            _ => None,
+        })
+        .collect();
+    if pi_files.is_empty() {
+        return Vec::new();
+    }
+    // OMP 优先：迁移可能为历史记录替换模型/平台，不能按新标签重算。
+    let mut seen: HashSet<_> = files
+        .values()
+        .filter_map(|(_, usage)| match usage {
+            FileUsage::Session(session) => Some(session.omp_entries.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    // 分支和克隆复制既有条目，但分支自己的新条目仍正常计入。
+    pi_files.sort_unstable_by_key(|&(path, _)| path);
+    pi_files
+        .into_iter()
+        .flat_map(|(_, records)| records)
+        .filter(|record| record.key.as_ref().is_none_or(|key| seen.insert(key)))
+        .map(|record| record.event.clone())
+        .collect()
+}
+
+fn collect_jsonl(dir: &Path, source: Source, out: &mut HashMap<PathBuf, Source>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            collect_jsonl(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "jsonl") {
-            out.push(path);
+        let kind = if source == Source::Pi {
+            // Pi 只扫描会话目录中的常规文件，不跟随子目录链接。
+            entry.file_type()
+        } else {
+            std::fs::metadata(&path).map(|meta| meta.file_type())
+        };
+        let Ok(kind) = kind else {
+            continue;
+        };
+        if kind.is_dir() {
+            collect_jsonl(&path, source, out);
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+            out.entry(path).or_insert(source);
         }
     }
 }
 
-fn parse_file(path: &Path) -> Vec<UsageEvent> {
-    let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    let mut events: Vec<UsageEvent> = Vec::new();
+fn parse_file(path: &Path) -> Option<SessionUsage> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut parsed = SessionUsage::default();
     let mut claude_msg_index: HashMap<String, usize> = HashMap::new();
     for line in BufReader::new(file).lines() {
-        let Ok(line) = line else {
-            continue;
+        let line = match line {
+            Ok(line) => line,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => continue,
+            Err(_) => return None,
         };
         // 逐行先做包含判断，绝大多数行（用户输入、工具输出）不含 usage。
         if !line.contains("\"usage\"") {
@@ -285,14 +390,6 @@ fn parse_file(path: &Path) -> Vec<UsageEvent> {
             .then_some(model_raw)
             .flatten()
             .and_then(provider_from_claude_code_model);
-        let Some(provider) = message
-            .get("provider")
-            .and_then(Value::as_str)
-            .and_then(provider_id)
-            .or(inferred_claude_code_provider)
-        else {
-            continue;
-        };
         let Some(usage) = message.get("usage").and_then(Value::as_object) else {
             continue;
         };
@@ -314,11 +411,31 @@ fn parse_file(path: &Path) -> Vec<UsageEvent> {
                 ]
                 .iter()
                 .map(|key| usage.get(*key).and_then(as_u64).unwrap_or(0))
-                .sum()
+                .fold(0, u64::saturating_add)
             });
         if total == 0 {
             continue;
         }
+        if row.get("type").and_then(Value::as_str) == Some("message")
+            && message.get("role").and_then(Value::as_str) == Some("assistant")
+        {
+            if let Some(key) = session_time_ms(
+                message.get("timestamp").and_then(Value::as_i64),
+                row.get("timestamp").and_then(Value::as_str),
+            )
+            .and_then(|time| SessionEntryKey::new(row.get("id").and_then(Value::as_str), time))
+            {
+                parsed.omp_entries.push(key);
+            }
+        }
+        let Some(provider) = message
+            .get("provider")
+            .and_then(Value::as_str)
+            .and_then(provider_id)
+            .or(inferred_claude_code_provider)
+        else {
+            continue;
+        };
         let model = model_raw.unwrap_or("未标记模型").to_string();
         let timestamp = row
             .get("timestamp")
@@ -339,15 +456,26 @@ fn parse_file(path: &Path) -> Vec<UsageEvent> {
                 .filter(|id| !id.is_empty())
             {
                 if let Some(&idx) = claude_msg_index.get(msg_id) {
-                    events[idx] = event;
+                    parsed.events[idx] = event;
                     continue;
                 }
-                claude_msg_index.insert(msg_id.to_string(), events.len());
+                claude_msg_index.insert(msg_id.to_string(), parsed.events.len());
             }
         }
-        events.push(event);
+        parsed.events.push(event);
     }
-    events
+    Some(parsed)
+}
+
+fn session_time_ms(message_ms: Option<i64>, entry_iso: Option<&str>) -> Option<i64> {
+    message_ms
+        .filter(|&time| time > 0 && chrono::DateTime::from_timestamp_millis(time).is_some())
+        .or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(entry_iso?)
+                .ok()
+                .map(|time| time.timestamp_millis())
+                .filter(|&time| time > 0)
+        })
 }
 
 fn as_u64(value: &Value) -> Option<u64> {
@@ -445,7 +573,7 @@ mod tests {
                 "not json at all".to_string(),
             ],
         );
-        let events = parse_file(&path);
+        let events = parse_file(&path).unwrap().events;
         assert_eq!(events.len(), 2, "未知平台、零值与非 message 行都不计");
         assert_eq!(events[0].total_tokens, 100);
         // totalTokens 缺失时按五个分项求和（30+10+5+4+1）。
@@ -455,6 +583,108 @@ mod tests {
             chrono::DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")
                 .unwrap()
                 .timestamp()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merges_pi_without_recounting_omp_imports_or_forks_across_refreshes() {
+        let dir = std::env::temp_dir().join(format!("cq-pi-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let omp = dir.join("omp");
+        let pi = dir.join("pi");
+        let midnight = parse_timestamp("2026-12-02T00:00:00+08:00").unwrap();
+        let row = |id: &str, provider: &str, model: &str, time_ms: i64, total: u64| {
+            serde_json::json!({
+                "type": "message", "id": id, "timestamp": "2026-12-02T00:00:05+08:00",
+                "message": {
+                    "role": "assistant", "provider": provider, "model": model,
+                    "timestamp": time_ms, "usage": {"totalTokens": total}
+                }
+            })
+            .to_string()
+        };
+        let prev = midnight * 1000 - 1;
+        let now = midnight * 1000 + 2;
+        write_session(
+            &omp,
+            "history.jsonl",
+            &[
+                row("old", "google-antigravity", "gemini-4-carbon", prev, 900),
+                row("other", "openrouter", "some-other-model", prev, 400),
+            ],
+        );
+        let imported = row("old", "openai-codex", "relabelled", prev, 900);
+        let imported_other = row("other", "zai-coding-cn", "glm-5.4", prev, 400);
+        let unique_yesterday = row("yesterday", "openai-codex", "gpt-test", prev, 120);
+        let unique_today = row("today", "openai-codex", "gpt-test", now, 80);
+        let pi_session = |id: &str| format!(r#"{{"type":"session","version":3,"id":"{id}"}}"#);
+        let original = write_session(
+            &pi,
+            "parent.jsonl",
+            &[
+                pi_session("parent"),
+                imported.clone(),
+                imported_other,
+                unique_yesterday,
+                unique_today.clone(),
+            ],
+        );
+        write_session(
+            &pi,
+            "child.jsonl",
+            &[
+                pi_session("child"),
+                imported,
+                unique_today,
+                // ID 只在会话内唯一，不同毫秒的新调用不能被折叠。
+                row("today", "openai-codex", "gpt-test", now + 1, 20),
+            ],
+        );
+
+        let mut store = Store::default();
+        let scan =
+            |store: &mut Store| scan_roots(store, std::slice::from_ref(&omp), Some(&pi), None);
+        let codex =
+            |store: &Store| aggregate_at(store.events_for(ProviderId::Codex), midnight + 60);
+        scan(&mut store);
+        let first = codex(&store);
+        assert_eq!(first[0].total_tokens, 100, "当天不含前一毫秒的调用");
+        assert_eq!(first[1].total_tokens, 220, "Pi 分支副本只计一次");
+        assert_eq!(first[3].total_tokens, 220);
+        assert_eq!(first[3].models[0].name, "gpt-test");
+        assert_eq!(
+            store.events_for(ProviderId::Antigravity)[0].total_tokens,
+            900
+        );
+        assert!(store.events_for(ProviderId::Glm).is_empty());
+        scan(&mut store);
+        assert_eq!(codex(&store), first, "重复刷新不得重复增加用量");
+
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&original)
+            .unwrap();
+        writeln!(
+            file,
+            "\n{}",
+            row("next", "openai-codex", "gpt-test", now + 2, 25)
+        )
+        .unwrap();
+        drop(file);
+        scan(&mut store);
+        assert_eq!(codex(&store)[0].total_tokens, 125);
+        assert_eq!(codex(&store)[3].total_tokens, 245);
+        std::fs::remove_file(original).unwrap();
+        scan(&mut store);
+        assert_eq!(codex(&store)[3].total_tokens, 100, "仍保留分支上可读的调用");
+        // 指定的 Pi 目录和已知 OMP 目录重叠时也不改变 OMP 归属。
+        scan_roots(&mut store, std::slice::from_ref(&omp), Some(&omp), None);
+        assert!(store.events_for(ProviderId::Codex).is_empty());
+        assert_eq!(
+            store.events_for(ProviderId::Antigravity)[0].total_tokens,
+            900,
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -589,7 +819,7 @@ mod tests {
                 .to_string(),
             ],
         );
-        let events = parse_file(&path);
+        let events = parse_file(&path).unwrap().events;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(events.len(), 1, "同一 message.id 的流式分片只保留最终一条");
         assert_eq!(events[0].provider, ProviderId::Claude);
@@ -655,7 +885,7 @@ mod tests {
                 .to_string(),
             ],
         );
-        let events = parse_file(&path);
+        let events = parse_file(&path).unwrap().events;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             events.len(),

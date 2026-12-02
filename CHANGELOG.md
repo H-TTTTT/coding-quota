@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- 现有平台卡片合并显示 Pi 本机会话的 Token 用量。只读扫描 `~/.pi/agent/sessions/**/*.jsonl`，按逐次调用的真实提供商、模型和时间归类，采用 `totalTokens`（缺失时加总输入、输出、缓存读写）；用条目 ID 和毫秒时间去重 Pi 分支及 OMP 迁移副本，优先保留 OMP 的原始归属。仅影响本机用量，不读取 Pi 凭据，不改变额度查询或卡片显示开关。自定义会话目录可用 `CODING_QUOTA_PI_SESSIONS`。
 - 智谱 Coding Plan（`glm`）卡片新增对 Claude Code / CCU 接入模式的联动支持：不额外重复挂出 Claude 卡片，而是把 `~/.claude/projects/**/*.jsonl` 中以 `glm-` 开头的助手会话（含 `glm-5.4` / `glm-5.4[1m]`，按 `message.id` 去重）合并计入智谱卡片本机 Token 用量统计（1天/7天/30天/累计）；同时当 omp 未保存 `zhipu-coding-plan` 凭据时，自动兜底只读 `~/.claude-profiles/<槽位>/{api,gateway}.env`（优先当前 `.current` 激活槽位）或 `~/.claude/settings.json` 中指向智谱域名的 `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY`。
 - 支持直接只读复用 WSL / 本机正版 Claude Code（`~/.claude/.credentials.json`、`~/.claude.json` 及 `~/.claude-profiles/<槽位>/` 多账号存档）的 OAuth 凭据与本地会话用量（`~/.claude/projects/**/*.jsonl`）：当配置了多个 Claude 账号槽位时，自动在同一张 Claude 卡片内并列展示全部账号的 5 小时与每周剩余额度，并以 `★` 标出当前 `claude-use` 激活的槽位（如 `1·ht9989 · 5 小时窗口`、`★2·haitao.tony · 5 小时窗口`）；每次请求前先经无凭据的 `api.anthropic.com/cdn-cgi/trace`（兜底 `claude.ai/cdn-cgi/trace`）严格校验出口同时满足 `loc=US` 且 `ip=192.220.35.115`，非专属美国家宽出口立即本地熔断不发 Token，请求头对齐正版 `claude-cli/2.1.310 (external, cli)` UA。
 - MiniMax 卡片在本机 MiniMax Code 登录态仍有效时，额外显示积分余额和周重置卡库存。额度窗口仍来自订阅 Key 的 `token_plan/remains`；积分与用量弹窗一致，读 `POST /matrix/api/v1/commerce/get_membership_info` 的 `op_credit_summary.total_remaining_amount`（该字段缺失时才用 `opcredit_balance`，确认为 0 也显示），不使用 `token_plan_credit.remaining_credits`。重置卡只读 `reset_card/list` 的数量和最早到期日。登录过期或接口失败时不编造 0，也不改写 MiniMax Code 的登录文件。

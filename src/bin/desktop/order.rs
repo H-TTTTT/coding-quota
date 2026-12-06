@@ -18,8 +18,8 @@ fn decode(text: &str) -> Vec<ProviderId> {
     }
     // 新平台或旧的部分顺序文件：按默认顺序补齐，不抹掉已有的排序。
     for provider in ProviderId::ALL {
-        if !order.contains(&provider) {
-            order.push(provider);
+        if !order.contains(provider) {
+            order.push(*provider);
         }
     }
     order

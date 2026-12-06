@@ -19,7 +19,10 @@ pub enum ProviderId {
 impl ProviderId {
     /// 展示顺序：各处的卡片顺序、`--snapshot` 与缓存的稳定落盘顺序都用它。
     /// 并行取数回来的是完成顺序，不按它排序卡片会每轮跳位置。
-    pub const ALL: [ProviderId; 10] = [
+    ///
+    /// 这里是顺序的唯一真相源：`ordinal()` 由它推导，取数分发也遍历它。
+    /// 新增平台只需在这里插入一行；漏掉会被 `parse_filter` 的交叉测试发现。
+    pub const ALL: &'static [ProviderId] = &[
         Self::Codex,
         Self::Claude,
         Self::Grok,
@@ -32,20 +35,13 @@ impl ProviderId {
         Self::Minimax,
     ];
 
-    /// 在 `ALL` 里的下标，用作稳定排序键。
+    /// 在 `ALL` 里的下标，用作稳定排序键。由 `ALL` 推导，不另存一份顺序，
+    /// 避免两处顺序漂移导致卡片排序静默错乱。
     pub fn ordinal(self) -> usize {
-        match self {
-            Self::Codex => 0,
-            Self::Claude => 1,
-            Self::Grok => 2,
-            Self::Glm => 3,
-            Self::Kimi => 4,
-            Self::Cursor => 5,
-            Self::Devin => 6,
-            Self::Antigravity => 7,
-            Self::Deepseek => 8,
-            Self::Minimax => 9,
-        }
+        Self::ALL
+            .iter()
+            .position(|provider| *provider == self)
+            .unwrap_or(usize::MAX)
     }
 
     pub fn title(self) -> &'static str {
@@ -264,4 +260,65 @@ impl ProviderReport {
 pub struct Snapshot {
     pub fetched_at: DateTime<Utc>,
     pub reports: Vec<ProviderReport>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinal_follows_all_order() {
+        for (index, provider) in ProviderId::ALL.iter().enumerate() {
+            assert_eq!(
+                provider.ordinal(),
+                index,
+                "{provider:?} 的 ordinal 与 ALL 顺序不一致"
+            );
+        }
+    }
+
+    #[test]
+    fn all_has_no_duplicates() {
+        let mut ordinals: Vec<usize> = ProviderId::ALL.iter().map(|p| p.ordinal()).collect();
+        ordinals.sort_unstable();
+        ordinals.dedup();
+        assert_eq!(ordinals.len(), ProviderId::ALL.len(), "ALL 里有重复平台");
+    }
+
+    /// `parse_filter` 的别名表和 `ALL` 互相交叉验证：别名解析出的平台必须出现在
+    /// `ALL` 里。否则新增平台时只加了别名却漏了 `ALL`，`ordinal()` 会落到
+    /// `usize::MAX`，卡片排到最后，而没有任何报错。
+    #[test]
+    fn every_alias_resolves_to_a_provider_in_all() {
+        for alias in [
+            "codex",
+            "claude",
+            "grok",
+            "glm",
+            "kimi",
+            "cursor",
+            "devin",
+            "antigravity",
+            "deepseek",
+            "minimax",
+        ] {
+            let provider =
+                ProviderId::parse_filter(alias).unwrap_or_else(|| panic!("{alias} 无法解析"));
+            assert!(
+                ProviderId::ALL.contains(&provider),
+                "{alias} 解析出的 {provider:?} 不在 ALL 里"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_filter_is_case_insensitive_and_trims() {
+        assert_eq!(
+            ProviderId::parse_filter("  Codex "),
+            Some(ProviderId::Codex)
+        );
+        assert_eq!(ProviderId::parse_filter("GLM"), Some(ProviderId::Glm));
+        assert_eq!(ProviderId::parse_filter("nope"), None);
+        assert_eq!(ProviderId::parse_filter(""), None);
+    }
 }

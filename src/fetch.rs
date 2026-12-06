@@ -71,7 +71,8 @@ pub async fn fetch_all_streaming(
         Ok(client) => client,
         Err(err) => {
             let reports: Vec<ProviderReport> = ProviderId::ALL
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|provider| only.is_none_or(|wanted| wanted == *provider))
                 .filter(|provider| !skip.contains(provider))
                 .map(|provider| ProviderReport::err(provider, None, err.clone()))
@@ -85,30 +86,21 @@ pub async fn fetch_all_streaming(
 
     let skip: Arc<[ProviderId]> = Arc::from(skip);
     let mut tasks = tokio::task::JoinSet::new();
-    for (provider, cred) in [
-        (ProviderId::Codex, creds.codex.clone()),
-        (ProviderId::Claude, creds.claude.clone()),
-        (ProviderId::Grok, creds.grok.clone()),
-        (ProviderId::Glm, creds.glm.clone()),
-        (ProviderId::Kimi, creds.kimi.clone()),
-        (ProviderId::Cursor, creds.cursor.clone()),
-        (ProviderId::Deepseek, creds.deepseek.clone()),
-        (ProviderId::Minimax, creds.minimax.clone()),
-    ] {
-        let client = client.clone();
+    // 遍历 ALL 分发，不在这里另列一份平台清单：新增平台只需加进 ALL，
+    // 漏加凭据分支会被 CredentialSet::for_provider 的穷尽 match 挡住编译。
+    for &provider in ProviderId::ALL {
         let skip = skip.clone();
-        tasks.spawn(async move { maybe_fetch(&client, provider, cred, only, &skip).await });
-    }
-    {
-        let skip = skip.clone();
-        tasks.spawn(async move { maybe_antigravity(only, &skip).await });
-    }
-    {
-        // Devin 首选 seat-management 接口（日/周都实时）；无凭据或失败时退回
-        // CLI 横幅（阻塞调用，由 maybe_devin 挪到 blocking 线程池）。
-        let skip = skip.clone();
-        let cred = creds.devin.clone();
-        tasks.spawn(async move { maybe_devin(client, cred, only, &skip).await });
+        let cred = creds.for_provider(provider);
+        tasks.spawn(async move {
+            match provider {
+                // Antigravity 走官方客户端的本地 Hub，不用 omp 凭据
+                ProviderId::Antigravity => maybe_antigravity(only, &skip).await,
+                // Devin 首选 seat-management 接口（日/周都实时）；无凭据或失败时退回
+                // CLI 横幅（阻塞调用，由 maybe_devin 挪到 blocking 线程池）。
+                ProviderId::Devin => maybe_devin(client, cred, only, &skip).await,
+                _ => maybe_fetch(client, provider, cred, only, &skip).await,
+            }
+        });
     }
 
     let mut reports = Vec::new();

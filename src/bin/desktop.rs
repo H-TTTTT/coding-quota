@@ -475,7 +475,8 @@ impl DesktopApp {
                         // Devin 取的是 CLI 横幅，不依赖凭据库：SQLite/UNC 瞬时抖动时
                         // 不该把它的好数据抹成一行「凭据读取失败」。
                         for provider in ProviderId::ALL
-                            .into_iter()
+                            .iter()
+                            .copied()
                             .filter(|provider| *provider != ProviderId::Devin)
                         {
                             publish(ProviderReport::err(provider, None, message.clone()));
@@ -1459,7 +1460,8 @@ mod card_drag_tests {
     fn dragging_at_viewport_edge_reaches_the_last_card() {
         let ctx = egui::Context::default();
         let reports: Vec<_> = ProviderId::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .map(|provider| {
                 ProviderReport::ok(
                     provider,
@@ -1514,7 +1516,8 @@ mod card_drag_tests {
         let ctx = egui::Context::default();
         configure_scrollbars(&ctx);
         let reports: Vec<_> = ProviderId::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .map(|provider| {
                 ProviderReport::ok(
                     provider,

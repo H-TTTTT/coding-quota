@@ -58,6 +58,29 @@ pub struct CredentialSet {
     pub minimax: Option<StoredCred>,
 }
 
+impl CredentialSet {
+    /// 按平台取凭据。分发取数时统一走这里，而不是在调用处逐个列举字段——
+    /// 这里的 match 是穷尽的，新增平台时编译器会强制补上分支，
+    /// 不会像数组字面量那样静默漏掉一个新平台。
+    ///
+    /// Antigravity 走官方客户端自己的登录态，没有 omp 凭据，返回 `None`。
+    pub fn for_provider(&self, provider: crate::model::ProviderId) -> Option<StoredCred> {
+        use crate::model::ProviderId;
+        match provider {
+            ProviderId::Codex => self.codex.clone(),
+            ProviderId::Claude => self.claude.clone(),
+            ProviderId::Grok => self.grok.clone(),
+            ProviderId::Glm => self.glm.clone(),
+            ProviderId::Kimi => self.kimi.clone(),
+            ProviderId::Cursor => self.cursor.clone(),
+            ProviderId::Devin => self.devin.clone(),
+            ProviderId::Antigravity => None,
+            ProviderId::Deepseek => self.deepseek.clone(),
+            ProviderId::Minimax => self.minimax.clone(),
+        }
+    }
+}
+
 /// 临时凭据副本的文件名前缀，见 `copy_db` / `sweep_stale_db_copies`。
 const DB_COPY_PREFIX: &str = "coding-quota-";
 

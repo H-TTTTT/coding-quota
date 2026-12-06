@@ -49,29 +49,57 @@ pub(super) fn provider_key(provider: ProviderId) -> &'static str {
         ProviderId::Minimax => "minimax",
     }
 }
-fn hidden_file() -> Option<std::path::PathBuf> {
+/// 配置文件路径统一从 `%APPDATA%\coding-quota\` 解析。内容处理与路径解析刻意分开：
+/// 下面每个 `parse_*` 都是纯函数，测试直接喂字符串，不必改环境变量。
+fn config_file(name: &str) -> Option<std::path::PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
     Some(
         std::path::PathBuf::from(appdata)
             .join("coding-quota")
-            .join("hidden_providers.txt"),
+            .join(name),
     )
+}
+
+fn hidden_file() -> Option<std::path::PathBuf> {
+    config_file("hidden_providers.txt")
+}
+
+/// 隐藏列表按空白分隔，容忍手改造成的空行和多余空格。
+fn parse_hidden(text: &str) -> Vec<String> {
+    text.split_whitespace().map(str::to_string).collect()
 }
 
 /// 存的是被隐藏的套餐，文件缺失即全部显示，将来新增平台也默认可见。
 pub fn load_hidden() -> Vec<String> {
-    let Some(path) = hidden_file() else {
-        return Vec::new();
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    text.split_whitespace().map(str::to_string).collect()
+    hidden_file()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| parse_hidden(&text))
+        .unwrap_or_default()
 }
 
 pub fn is_hidden(hidden: &[String], provider: ProviderId) -> bool {
     let key = provider_key(provider);
     hidden.iter().any(|item| item == key)
+}
+
+/// 切换某平台的隐藏状态，返回新列表。已有顺序保持不变，
+/// 这样写回文件时不会把用户手排的顺序打乱。
+fn toggled_hidden(hidden: &[String], key: &str) -> Vec<String> {
+    let mut next = hidden.to_vec();
+    match next.iter().position(|item| item == key) {
+        Some(index) => {
+            next.remove(index);
+        }
+        None => next.push(key.to_string()),
+    }
+    next
+}
+
+fn write_config(path: &std::path::Path, contents: &str) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, contents);
 }
 
 /// 托盘「刷新频率」可选项（秒）。
@@ -85,56 +113,50 @@ const INTERVALS: &[(u64, &str)] = &[
 const DEFAULT_INTERVAL_SECS: u64 = 300;
 
 fn interval_file() -> Option<std::path::PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    Some(
-        std::path::PathBuf::from(appdata)
-            .join("coding-quota")
-            .join("refresh_interval_secs.txt"),
-    )
+    config_file("refresh_interval_secs.txt")
+}
+
+/// 内容不在可选项里（手改、损坏、空白）一律退回默认 5 分钟，
+/// 不接受任意秒数：间隔会直接决定各平台的请求频率。
+fn parse_interval(text: &str) -> u64 {
+    text.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|secs| INTERVALS.iter().any(|(option, _)| option == secs))
+        .unwrap_or(DEFAULT_INTERVAL_SECS)
 }
 
 /// 当前刷新间隔（秒）。文件缺失或内容不在可选项里时用默认 5 分钟。
 pub fn load_interval() -> std::time::Duration {
     let secs = interval_file()
         .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .filter(|secs| INTERVALS.iter().any(|(option, _)| option == secs))
+        .map(|text| parse_interval(&text))
         .unwrap_or(DEFAULT_INTERVAL_SECS);
     std::time::Duration::from_secs(secs)
 }
 
 fn save_interval(secs: u64) {
     let Some(path) = interval_file() else { return };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, secs.to_string());
+    write_config(&path, &secs.to_string());
 }
 
 /// 隐藏列表映射为 ProviderId，供取数层整体跳过（退订的平台不再请求）。
-pub fn hidden_provider_ids() -> Vec<ProviderId> {
-    let hidden = load_hidden();
+fn ids_from_hidden(hidden: &[String]) -> Vec<ProviderId> {
     PROVIDERS
         .iter()
-        .filter(|(provider, _)| is_hidden(&hidden, *provider))
+        .filter(|(provider, _)| is_hidden(hidden, *provider))
         .map(|(provider, _)| *provider)
         .collect()
 }
 
+pub fn hidden_provider_ids() -> Vec<ProviderId> {
+    ids_from_hidden(&load_hidden())
+}
+
 fn toggle_hidden(provider: ProviderId) {
     let Some(path) = hidden_file() else { return };
-    let key = provider_key(provider);
-    let mut hidden = load_hidden();
-    match hidden.iter().position(|item| item == key) {
-        Some(index) => {
-            hidden.remove(index);
-        }
-        None => hidden.push(key.to_string()),
-    }
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, hidden.join("\n"));
+    let next = toggled_hidden(&load_hidden(), provider_key(provider));
+    write_config(&path, &next.join("\n"));
 }
 
 #[cfg(windows)]
@@ -160,32 +182,26 @@ pub fn notify(title: &str, body: &str) {
 pub fn notify(_title: &str, _body: &str) {}
 
 /// 额度告警开关：文件缺失视为开启（默认要提醒），写 "0" 关闭。
+fn parse_alerts(text: &str) -> bool {
+    text.trim() != "0"
+}
+
 pub fn alerts_enabled() -> bool {
-    let Some(path) = alerts_file() else {
-        return true;
-    };
-    !std::fs::read_to_string(path)
-        .map(|text| text.trim() == "0")
-        .unwrap_or(false)
+    alerts_file()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| parse_alerts(&text))
+        .unwrap_or(true)
 }
 
 pub fn set_alerts(enabled: bool) {
     let Some(path) = alerts_file() else {
         return;
     };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, if enabled { "1" } else { "0" });
+    write_config(&path, if enabled { "1" } else { "0" });
 }
 
 fn alerts_file() -> Option<std::path::PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    Some(
-        std::path::PathBuf::from(appdata)
-            .join("coding-quota")
-            .join("alerts_enabled.txt"),
-    )
+    config_file("alerts_enabled.txt")
 }
 
 #[cfg(not(windows))]
@@ -1241,5 +1257,123 @@ mod imp {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         ) == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    /// 托盘键必须能被 `--provider` 解析回来：两边是同一套命名，
+    /// 任何一边改名而另一边没跟上，隐藏列表就会静默失效。
+    #[test]
+    fn tray_keys_round_trip_through_parse_filter() {
+        for (provider, _) in PROVIDERS {
+            assert_eq!(
+                ProviderId::parse_filter(provider_key(provider)),
+                Some(provider),
+                "{provider:?} 的托盘键解析不回来"
+            );
+        }
+    }
+
+    /// 托盘菜单项必须覆盖全部平台，漏一个就在菜单里少一项。
+    #[test]
+    fn tray_menu_covers_every_provider() {
+        for provider in ProviderId::ALL {
+            assert!(
+                PROVIDERS.iter().any(|(listed, _)| listed == provider),
+                "{provider:?} 不在托盘菜单里"
+            );
+        }
+        let mut all_keys: Vec<&str> = PROVIDERS.iter().map(|(p, _)| provider_key(*p)).collect();
+        all_keys.sort_unstable();
+        all_keys.dedup();
+        assert_eq!(all_keys.len(), PROVIDERS.len(), "托盘键有重复");
+    }
+
+    #[test]
+    fn parse_hidden_tolerates_hand_edits() {
+        assert_eq!(parse_hidden("codex\nkimi\n"), keys(&["codex", "kimi"]));
+        assert_eq!(parse_hidden("  codex   kimi  "), keys(&["codex", "kimi"]));
+        assert_eq!(parse_hidden("codex\n\n\nkimi\n"), keys(&["codex", "kimi"]));
+        assert!(parse_hidden("").is_empty());
+        assert!(parse_hidden("   \n \t ").is_empty());
+    }
+
+    #[test]
+    fn is_hidden_matches_only_the_exact_key() {
+        let hidden = keys(&["codex", "glm"]);
+        assert!(is_hidden(&hidden, ProviderId::Codex));
+        assert!(is_hidden(&hidden, ProviderId::Glm));
+        assert!(!is_hidden(&hidden, ProviderId::Kimi));
+        assert!(!is_hidden(&[], ProviderId::Codex));
+    }
+
+    /// 切换只增删目标项，其余顺序原样保留——写回文件时不能打乱用户的排列。
+    #[test]
+    fn toggled_hidden_adds_and_removes_without_reordering() {
+        let current = keys(&["codex", "kimi", "glm"]);
+        assert_eq!(
+            toggled_hidden(&current, "kimi"),
+            keys(&["codex", "glm"]),
+            "移除中间项后其余顺序不变"
+        );
+        assert_eq!(
+            toggled_hidden(&current, "cursor"),
+            keys(&["codex", "kimi", "glm", "cursor"]),
+            "新增项追加到末尾"
+        );
+        assert_eq!(
+            toggled_hidden(&[], "codex"),
+            keys(&["codex"]),
+            "空列表也能新增"
+        );
+        assert!(toggled_hidden(&keys(&["codex"]), "codex").is_empty());
+    }
+
+    /// 间隔只接受菜单里列出的秒数：它直接决定各平台的请求频率，
+    /// 手改成任意值不该被照单全收。
+    #[test]
+    fn parse_interval_accepts_only_menu_options() {
+        for (option, _) in INTERVALS {
+            assert_eq!(parse_interval(&option.to_string()), *option);
+        }
+        assert_eq!(parse_interval("  600\n"), 600, "容忍首尾空白");
+        assert_eq!(parse_interval("45"), DEFAULT_INTERVAL_SECS);
+        assert_eq!(parse_interval("0"), DEFAULT_INTERVAL_SECS);
+        assert_eq!(parse_interval("-60"), DEFAULT_INTERVAL_SECS);
+        assert_eq!(parse_interval("abc"), DEFAULT_INTERVAL_SECS);
+        assert_eq!(parse_interval(""), DEFAULT_INTERVAL_SECS);
+        assert_eq!(parse_interval("300.5"), DEFAULT_INTERVAL_SECS);
+    }
+
+    #[test]
+    fn ids_from_hidden_keeps_menu_order_and_ignores_unknowns() {
+        assert_eq!(
+            ids_from_hidden(&keys(&["glm", "codex"])),
+            vec![ProviderId::Codex, ProviderId::Glm],
+            "按菜单顺序返回，不按文件顺序"
+        );
+        assert!(
+            ids_from_hidden(&keys(&["no-such-provider"])).is_empty(),
+            "未知键不该产生任何平台"
+        );
+        assert!(ids_from_hidden(&[]).is_empty());
+    }
+
+    /// 只有 "0" 关闭告警；空文件、空白、其他内容都保持开启。
+    #[test]
+    fn parse_alerts_disables_only_on_zero() {
+        assert!(!parse_alerts("0"));
+        assert!(!parse_alerts("  0 \n"));
+        assert!(parse_alerts("1"));
+        assert!(parse_alerts(""));
+        assert!(parse_alerts("   "));
+        assert!(parse_alerts("false"));
     }
 }

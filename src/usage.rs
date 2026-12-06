@@ -19,6 +19,8 @@ mod pi;
 
 /// 聚合结果的保鲜间隔：与挂件刷新节奏一致，避免每轮都重扫目录。
 const REFRESH_INTERVAL: Duration = Duration::from_secs(120);
+/// 会话目录扫描的最大深度。正常布局只有两三层，这是给异常链接结构的兜底。
+const MAX_SCAN_DEPTH: usize = 12;
 
 #[derive(Debug, Clone)]
 struct UsageEvent {
@@ -304,41 +306,32 @@ fn scan_roots(
             next.insert(path, previous);
         }
     }
-    store.pi_events = dedup_pi_events(&next);
+    store.pi_events = pi::dedup_events(&next);
     store.files = next;
 }
 
-fn dedup_pi_events(files: &HashMap<PathBuf, (FileKey, FileUsage)>) -> Vec<UsageEvent> {
-    let mut pi_files: Vec<_> = files
-        .iter()
-        .filter_map(|(path, (_, usage))| match usage {
-            FileUsage::Pi(records) if !records.is_empty() => Some((path, records)),
-            _ => None,
-        })
-        .collect();
-    if pi_files.is_empty() {
-        return Vec::new();
-    }
-    // OMP 优先：迁移可能为历史记录替换模型/平台，不能按新标签重算。
-    let mut seen: HashSet<_> = files
-        .values()
-        .filter_map(|(_, usage)| match usage {
-            FileUsage::Session(session) => Some(session.omp_entries.iter()),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    // 分支和克隆复制既有条目，但分支自己的新条目仍正常计入。
-    pi_files.sort_unstable_by_key(|&(path, _)| path);
-    pi_files
-        .into_iter()
-        .flat_map(|(_, records)| records)
-        .filter(|record| record.key.as_ref().is_none_or(|key| seen.insert(key)))
-        .map(|record| record.event.clone())
-        .collect()
+fn collect_jsonl(dir: &Path, source: Source, out: &mut HashMap<PathBuf, Source>) {
+    collect_jsonl_into(dir, source, out, &mut HashSet::new(), 0);
 }
 
-fn collect_jsonl(dir: &Path, source: Source, out: &mut HashMap<PathBuf, Source>) {
+/// 会话目录里的 junction / 符号链接可能指回祖先目录：跟着走会成环，一路递归到栈溢出，
+/// 把挂件线程带崩。按真实路径去重（同一个目录只进一次），深度上限作为第二层兜底。
+fn collect_jsonl_into(
+    dir: &Path,
+    source: Source,
+    out: &mut HashMap<PathBuf, Source>,
+    visited: &mut HashSet<PathBuf>,
+    depth: usize,
+) {
+    if depth >= MAX_SCAN_DEPTH {
+        return;
+    }
+    // canonicalize 解开符号链接并给出唯一路径；成环时第二次进入会被这里拦下。
+    // 解析失败就退回原路径，同一路径仍然只进一次。
+    let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(real) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -354,7 +347,7 @@ fn collect_jsonl(dir: &Path, source: Source, out: &mut HashMap<PathBuf, Source>)
             continue;
         };
         if kind.is_dir() {
-            collect_jsonl(&path, source, out);
+            collect_jsonl_into(&path, source, out, visited, depth + 1);
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
             out.entry(path).or_insert(source);
         }
@@ -898,5 +891,53 @@ mod tests {
         assert_eq!(events[1].provider, ProviderId::Glm);
         assert_eq!(events[1].model, "glm-5.4[1m]");
         assert_eq!(events[1].total_tokens, 3354 + 261312 + 1139);
+    }
+
+    /// 异常嵌套的目录必须在深度上限处停下，否则递归会把线程栈撑爆。
+    #[test]
+    fn collect_jsonl_stops_at_the_depth_limit() {
+        let root = std::env::temp_dir().join(format!("cq-usage-depth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let shallow = write_session(&root, "top.jsonl", &[]);
+        // 比上限多几层，最深那层放一个 jsonl：应该扫不到
+        let mut deep = root.clone();
+        for level in 0..=MAX_SCAN_DEPTH {
+            deep.push(format!("d{level}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let buried = write_session(&deep, "deep.jsonl", &[]);
+
+        let mut out = HashMap::new();
+        collect_jsonl(&root, Source::Session, &mut out);
+        assert!(out.contains_key(&shallow), "浅层文件应该照常扫到");
+        assert!(!out.contains_key(&buried), "超过深度上限的文件不该扫到");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 符号链接指回祖先目录时，跟着 `metadata` 走会成环：不去重就会经由链接路径把
+    /// 同一个真实目录反复扫一遍，直到撞上深度上限。这里断言成环路径不产生任何条目。
+    #[cfg(unix)]
+    #[test]
+    fn collect_jsonl_does_not_loop_on_a_symlink_cycle() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("cq-usage-cycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inner = root.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let real = write_session(&inner, "real.jsonl", &[]);
+        // inner/loop -> root：指回祖先
+        symlink(&root, inner.join("loop")).unwrap();
+
+        let mut out = HashMap::new();
+        collect_jsonl(&root, Source::Session, &mut out);
+        assert!(out.contains_key(&real), "真实文件仍要扫到");
+        assert!(
+            !out.keys()
+                .any(|path| path.to_string_lossy().contains("loop")),
+            "成环的链接路径不该产生条目，实际扫到：{:?}",
+            out.keys().collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

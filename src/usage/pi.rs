@@ -1,11 +1,12 @@
 //! 只读 Pi session JSONL。不加载 auth/models 配置，也不保留对话或工具正文。
 
-use super::{provider_id, session_time_ms, SessionEntryKey, UsageEvent};
+use super::{provider_id, session_time_ms, FileKey, FileUsage, SessionEntryKey, UsageEvent};
 use crate::model::ProviderId;
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) struct Record {
     pub(super) key: Option<SessionEntryKey>,
@@ -163,6 +164,37 @@ fn pi_provider_id(raw: &str) -> Option<ProviderId> {
         "minimax" | "minimax-cn" => Some(ProviderId::Minimax),
         raw => provider_id(raw),
     }
+}
+
+/// Pi 记录与 OMP 会话记录去重：同一条调用可能既被 OMP 导入过、又在 Pi 里留有原记录。
+/// OMP 优先——迁移可能为历史记录替换了模型/平台，不能按 Pi 的新标签重算。
+pub(super) fn dedup_events(files: &HashMap<PathBuf, (FileKey, FileUsage)>) -> Vec<UsageEvent> {
+    let mut pi_files: Vec<_> = files
+        .iter()
+        .filter_map(|(path, (_, usage))| match usage {
+            FileUsage::Pi(records) if !records.is_empty() => Some((path, records)),
+            _ => None,
+        })
+        .collect();
+    if pi_files.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: HashSet<_> = files
+        .values()
+        .filter_map(|(_, usage)| match usage {
+            FileUsage::Session(session) => Some(session.omp_entries.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    // 分支和克隆复制既有条目，但分支自己的新条目仍正常计入。
+    pi_files.sort_unstable_by_key(|&(path, _)| path);
+    pi_files
+        .into_iter()
+        .flat_map(|(_, records)| records)
+        .filter(|record| record.key.as_ref().is_none_or(|key| seen.insert(key)))
+        .map(|record| record.event.clone())
+        .collect()
 }
 
 #[cfg(test)]

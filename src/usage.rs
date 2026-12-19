@@ -1,4 +1,4 @@
-//! 本机 OMP、Pi、Claude Code 与 Antigravity 桌面客户端的 token 用量。
+//! 本机 OMP、Pi、原生 Codex、Claude Code 与 Antigravity 桌面客户端的 token 用量。
 //!
 //! 按模型调用聚合成当日（北京时间 0 点清零）/ 近 7 天 / 30 天与本机累计。
 //! 「本机累计」只是当前设备仍保留的日志合计，不等于服务端账号累计。
@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 mod agy;
+mod codex;
 mod pi;
 
 /// 聚合结果的保鲜间隔：与挂件刷新节奏一致，避免每轮都重扫目录。
@@ -34,6 +35,7 @@ struct UsageEvent {
 enum Source {
     Session,
     Pi,
+    Codex,
     Antigravity,
 }
 
@@ -67,19 +69,22 @@ impl SessionEntryKey {
 struct SessionUsage {
     events: Vec<UsageEvent>,
     omp_entries: Vec<SessionEntryKey>,
+    codex_response_ids: Vec<Box<str>>,
 }
 
 enum FileUsage {
     Session(SessionUsage),
     Pi(Vec<pi::Record>),
+    Codex(Vec<codex::Record>),
     Antigravity(Vec<UsageEvent>),
 }
 
 impl FileUsage {
-    fn non_pi_events(&self) -> &[UsageEvent] {
+    fn base_events(&self) -> &[UsageEvent] {
         match self {
             Self::Session(session) => &session.events,
-            Self::Pi(_) => &[],
+            // Pi 和原生 Codex 先跨文件去重，再作为增量加入。
+            Self::Pi(_) | Self::Codex(_) => &[],
             Self::Antigravity(events) => events,
         }
     }
@@ -88,7 +93,7 @@ impl FileUsage {
 #[derive(Default)]
 struct Store {
     files: HashMap<PathBuf, (FileKey, FileUsage)>,
-    pi_events: Vec<UsageEvent>,
+    supplemental_events: Vec<UsageEvent>,
     scanned_at: Option<Instant>,
 }
 
@@ -96,8 +101,8 @@ impl Store {
     fn events_for(&self, provider: ProviderId) -> Vec<UsageEvent> {
         self.files
             .values()
-            .flat_map(|(_, usage)| usage.non_pi_events())
-            .chain(&self.pi_events)
+            .flat_map(|(_, usage)| usage.base_events())
+            .chain(&self.supplemental_events)
             .filter(|event| event.provider == provider)
             .cloned()
             .collect()
@@ -237,8 +242,15 @@ fn refresh_if_stale() {
         }
     }
     let pi_root = credentials::pi_sessions_root();
+    let codex_home = credentials::codex_home();
     let agy_root = credentials::antigravity_conversations_root();
-    scan_roots(&mut store, &roots, pi_root.as_deref(), agy_root.as_deref());
+    scan_roots(
+        &mut store,
+        &roots,
+        pi_root.as_deref(),
+        codex_home.as_deref(),
+        agy_root.as_deref(),
+    );
     store.scanned_at = Some(Instant::now());
     *guard = Some(store);
 }
@@ -248,6 +260,7 @@ fn scan_roots(
     store: &mut Store,
     roots: &[PathBuf],
     pi_root: Option<&Path>,
+    codex_home: Option<&Path>,
     agy_root: Option<&Path>,
 ) {
     let mut current = HashMap::new();
@@ -256,6 +269,11 @@ fn scan_roots(
     }
     if let Some(root) = pi_root {
         collect_jsonl(root, Source::Pi, &mut current);
+    }
+    if let Some(home) = codex_home {
+        for dir in ["sessions", "archived_sessions"] {
+            collect_jsonl(&home.join(dir), Source::Codex, &mut current);
+        }
     }
     if let Some(root) = agy_root {
         if let Ok(entries) = std::fs::read_dir(root) {
@@ -297,6 +315,7 @@ fn scan_roots(
         let usage = match source {
             Source::Session => parse_file(&path).map(FileUsage::Session),
             Source::Pi => pi::read_file(&path).ok().map(FileUsage::Pi),
+            Source::Codex => codex::read_file(&path).ok().map(FileUsage::Codex),
             Source::Antigravity => agy::read_database(&path).map(FileUsage::Antigravity),
         };
         if let Some(usage) = usage {
@@ -306,7 +325,13 @@ fn scan_roots(
             next.insert(path, previous);
         }
     }
-    store.pi_events = pi::dedup_events(&next);
+    let pi = pi::dedup_records(&next);
+    let native = codex::dedup_events(&next, &pi);
+    store.supplemental_events = pi
+        .into_iter()
+        .map(|r| r.event.clone())
+        .chain(native)
+        .collect();
     store.files = next;
 }
 
@@ -337,8 +362,8 @@ fn collect_jsonl_into(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let kind = if source == Source::Pi {
-            // Pi 只扫描会话目录中的常规文件，不跟随子目录链接。
+        let kind = if matches!(source, Source::Pi | Source::Codex) {
+            // Pi / Codex 只扫描会话目录中的常规文件，不跟随子目录链接。
             entry.file_type()
         } else {
             std::fs::metadata(&path).map(|meta| meta.file_type())
@@ -348,7 +373,11 @@ fn collect_jsonl_into(
         };
         if kind.is_dir() {
             collect_jsonl_into(&path, source, out, visited, depth + 1);
-        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+        } else if kind.is_file()
+            && path.extension().is_some_and(|ext| ext == "jsonl")
+            && (source != Source::Codex
+                || entry.file_name().to_string_lossy().starts_with("rollout-"))
+        {
             out.entry(path).or_insert(source);
         }
     }
@@ -429,6 +458,15 @@ fn parse_file(path: &Path) -> Option<SessionUsage> {
         else {
             continue;
         };
+        if provider == ProviderId::Codex {
+            if let Some(id) = message
+                .get("responseId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                parsed.codex_response_ids.push(id.into());
+            }
+        }
         let model = model_raw.unwrap_or("未标记模型").to_string();
         let timestamp = row
             .get("timestamp")
@@ -636,8 +674,9 @@ mod tests {
         );
 
         let mut store = Store::default();
-        let scan =
-            |store: &mut Store| scan_roots(store, std::slice::from_ref(&omp), Some(&pi), None);
+        let scan = |store: &mut Store| {
+            scan_roots(store, std::slice::from_ref(&omp), Some(&pi), None, None)
+        };
         let codex =
             |store: &Store| aggregate_at(store.events_for(ProviderId::Codex), midnight + 60);
         scan(&mut store);
@@ -673,13 +712,106 @@ mod tests {
         scan(&mut store);
         assert_eq!(codex(&store)[3].total_tokens, 100, "仍保留分支上可读的调用");
         // 指定的 Pi 目录和已知 OMP 目录重叠时也不改变 OMP 归属。
-        scan_roots(&mut store, std::slice::from_ref(&omp), Some(&omp), None);
+        scan_roots(
+            &mut store,
+            std::slice::from_ref(&omp),
+            Some(&omp),
+            None,
+            None,
+        );
         assert!(store.events_for(ProviderId::Codex).is_empty());
         assert_eq!(
             store.events_for(ProviderId::Antigravity)[0].total_tokens,
             900,
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_history_survives_pi_updates_and_native_copies() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "cq-native-codex-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let omp = dir.join("omp");
+        let pi = dir.join("pi");
+        let native = dir.join("codex");
+        let when = "2026-12-20T01:00:00+08:00";
+        let assistant = |id: &str, total: u64| {
+            serde_json::json!({
+                "type":"message", "id":id, "timestamp":when,
+                "message":{"responseId":id, "role":"assistant", "provider":"openai-codex",
+                    "model":"gpt-test", "usage":{"totalTokens":total}}
+            })
+            .to_string()
+        };
+        let call = |id: &str, total: u64| {
+            serde_json::json!({
+                "type":"token_usage_record", "timestamp":when,
+                "payload":{"response_id":id, "model":"gpt-test", "usage":{"total_tokens":total}}
+            })
+            .to_string()
+        };
+        let header = r#"{"type":"session_meta","payload":{"model_provider":"openai"}}"#.to_string();
+        write_session(&omp, "old.jsonl", &[assistant("omp", 100)]);
+        let pi_log = write_session(
+            &pi,
+            "new.jsonl",
+            &[
+                r#"{"type":"session","id":"pi","version":3}"#.to_string(),
+                assistant("omp", 100),
+                assistant("pi", 20),
+            ],
+        );
+        let active = write_session(
+            &native,
+            "sessions/2026/12/20/rollout-a.jsonl",
+            &[
+                header.clone(),
+                call("omp", 100),
+                call("pi", 20),
+                call("native", 30),
+            ],
+        );
+        write_session(
+            &native,
+            "archived_sessions/rollout-b.jsonl",
+            &[header.clone(), call("native", 30), call("branch", 30)],
+        );
+        write_session(
+            &native,
+            "sessions/other.jsonl",
+            &[header, call("unrelated", 999)],
+        );
+        let mut store = Store::default();
+        let mut refresh = || {
+            scan_roots(
+                &mut store,
+                std::slice::from_ref(&omp),
+                Some(&pi),
+                Some(&native),
+                None,
+            );
+            store
+                .events_for(ProviderId::Codex)
+                .iter()
+                .map(|event| event.total_tokens)
+                .sum::<u64>()
+        };
+        assert_eq!(refresh(), 180);
+        assert_eq!(refresh(), 180);
+        let append = |path, line: String| {
+            let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(f, "\n{line}").unwrap();
+        };
+        append(&pi_log, assistant("next", 7));
+        assert_eq!(refresh(), 187, "Pi 新消息不能覆盖原生历史");
+        append(&active, call("next-native", 12));
+        assert_eq!(refresh(), 199, "原生新请求不能覆盖 Pi 或 OMP");
+        assert_eq!(refresh(), 199);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 时间桶按事件时间归入 1d/7d/30d/累计；模型明细按用量降序。

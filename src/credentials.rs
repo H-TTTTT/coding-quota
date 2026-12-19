@@ -210,6 +210,17 @@ pub(crate) fn pi_sessions_root() -> Option<PathBuf> {
         .find(|root| root.is_dir())
 }
 
+/// 原生 Codex App / CLI 的本地数据目录。只扫描会话，不经由 omp 查找或读取 Codex 凭据。
+pub(crate) fn codex_home() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("CODEX_HOME").filter(|path| !path.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    local_homes()
+        .into_iter()
+        .map(|home| home.join(".codex"))
+        .find(|root| root.is_dir())
+}
+
 /// Claude Code 会话日志目录列表（`~/.claude/projects`），供本地 Token 统计只读扫描。
 pub fn claude_projects_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();

@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Codex 卡片本机用量补计官方桌面版和 CLI 的本地会话，与原有 OMP、Pi 用量合并。优先读取逐次响应的 `token_usage_record`，相同响应的分支、归档副本与额度快照不再重复计入；不改变官方额度、积分或凭据。
+
 ## 0.4.0 - 2026-12-04
 
 ### Added

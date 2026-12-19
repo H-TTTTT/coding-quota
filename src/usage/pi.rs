@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct Record {
     pub(super) key: Option<SessionEntryKey>,
+    pub(super) response_id: Option<Box<str>>,
     pub(super) event: UsageEvent,
 }
 
@@ -40,6 +41,7 @@ struct Message {
     provider: Option<String>,
     model: Option<String>,
     response_model: Option<String>,
+    response_id: Option<Box<str>>,
     timestamp: Option<i64>,
     usage: Option<Tokens>,
 }
@@ -119,7 +121,7 @@ fn read_session(mut reader: impl BufRead) -> io::Result<Vec<Record>> {
 }
 
 fn parse_entry(row: Entry) -> Option<Record> {
-    let (provider, model, usage, message_ms) = match row.kind.as_str() {
+    let (provider, model, usage, message_ms, response_id) = match row.kind.as_str() {
         "message" => {
             let message = row.message?;
             if message.role != "assistant" {
@@ -133,9 +135,10 @@ fn parse_entry(row: Entry) -> Option<Record> {
                     .or(message.model),
                 message.usage,
                 message.timestamp,
+                message.response_id,
             )
         }
-        "usage" => (row.provider, row.model, row.usage, None),
+        "usage" => (row.provider, row.model, row.usage, None, None),
         _ => return None,
     };
     let provider = pi_provider_id(provider?.trim())?;
@@ -148,6 +151,7 @@ fn parse_entry(row: Entry) -> Option<Record> {
     }
     Some(Record {
         key: SessionEntryKey::new(row.id.as_deref(), timestamp_ms),
+        response_id: response_id.filter(|id| provider == ProviderId::Codex && !id.is_empty()),
         event: UsageEvent {
             provider,
             timestamp: timestamp_ms / 1_000,
@@ -168,7 +172,7 @@ fn pi_provider_id(raw: &str) -> Option<ProviderId> {
 
 /// Pi 记录与 OMP 会话记录去重：同一条调用可能既被 OMP 导入过、又在 Pi 里留有原记录。
 /// OMP 优先——迁移可能为历史记录替换了模型/平台，不能按 Pi 的新标签重算。
-pub(super) fn dedup_events(files: &HashMap<PathBuf, (FileKey, FileUsage)>) -> Vec<UsageEvent> {
+pub(super) fn dedup_records(files: &HashMap<PathBuf, (FileKey, FileUsage)>) -> Vec<&Record> {
     let mut pi_files: Vec<_> = files
         .iter()
         .filter_map(|(path, (_, usage))| match usage {
@@ -193,7 +197,6 @@ pub(super) fn dedup_events(files: &HashMap<PathBuf, (FileKey, FileUsage)>) -> Ve
         .into_iter()
         .flat_map(|(_, records)| records)
         .filter(|record| record.key.as_ref().is_none_or(|key| seen.insert(key)))
-        .map(|record| record.event.clone())
         .collect()
 }
 

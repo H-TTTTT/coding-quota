@@ -24,12 +24,16 @@ const BACKOFF_MAX: Duration = Duration::from_secs(3600);
 /// 复用同一个 HTTP client：连接与 TLS 会话能跨轮复用，不必每轮重建连接池、重做握手。
 static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
+fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+}
+
 fn http_client() -> Result<&'static reqwest::Client, String> {
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(TIMEOUT)
-                .connect_timeout(CONNECT_TIMEOUT)
+            http_client_builder()
                 .build()
                 .map_err(|err| format!("http client: {err}"))
         })

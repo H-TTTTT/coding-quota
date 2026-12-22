@@ -1,6 +1,18 @@
 use super::*;
 
+#[cfg(any(windows, test))]
+mod proxy;
+
 pub(super) async fn fetch(client: &reqwest::Client, cred: StoredCred) -> ProviderReport {
+    // 只让 Codex 跟随 Windows 系统代理。额度、401 重试和重置卡共用本轮的连接。
+    #[cfg(windows)]
+    let system_client = match proxy::system_client() {
+        Ok(client) => client,
+        Err(err) => return ProviderReport::err(ProviderId::Codex, cred.identity, err),
+    };
+    #[cfg(windows)]
+    let client = system_client.as_ref().unwrap_or(client);
+
     let plan = cred.plan.clone();
     let account_fallback = cred.account_id.clone();
     let detail_fallback = account_fallback.clone();

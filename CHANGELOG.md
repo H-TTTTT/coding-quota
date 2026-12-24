@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- 修复 Codex 登录令牌到期后，Windows 挂件可以查额度、WSL 内 OMP 却无法续期的问题。仅在需要取令牌时为 Codex 子进程传递本机 HTTP 代理端口；WSL NAT 使用宿主机网关，镜像网络使用回环，已有 WSL 代理优先。未启用代理的软路由环境保持原有行为。
 - 修复 Windows 桌面自启时 Codex 额度一直超时的问题：额度和重置卡查询自动使用当前用户启用的手动系统代理（如 Clash Verge），保留显式代理环境变量和绕过规则；未开代理时仍由系统路由直连，适用于家用软路由。其他平台的网络设置不变。
 - Codex 卡片本机用量补计官方桌面版和 CLI 的本地会话，与原有 OMP、Pi 用量合并。优先读取逐次响应的 `token_usage_record`，相同响应的分支、归档副本与额度快照不再重复计入；不改变官方额度、积分或凭据。
 

@@ -236,8 +236,7 @@ where
         Err(err)
             if err.starts_with("HTTP 401") && cred.kind.as_deref() != Some("claude_code_oauth") =>
         {
-            let Some(fresh) = credentials::secret_from_omp(omp_provider, cred.oauth_account, true)
-            else {
+            let Some(fresh) = omp_secret(cred, omp_provider, true) else {
                 return Err(err);
             };
             if fresh == token {
@@ -256,7 +255,18 @@ fn resolve_secret(cred: &StoredCred, omp_provider: &str) -> Option<String> {
     // the authoritative signal and fetch_with_refresh retries it once.
     cred.access
         .clone()
-        .or_else(|| credentials::secret_from_omp(omp_provider, cred.oauth_account, false))
+        .or_else(|| omp_secret(cred, omp_provider, false))
+}
+
+fn omp_secret(cred: &StoredCred, provider: &str, force: bool) -> Option<String> {
+    // 仅在确实需要 OMP 取令牌时解析代理，不在普通刷新轮次启动 WSL。
+    #[cfg(windows)]
+    if provider == "openai-codex" {
+        if let Some(port) = codex::proxy::omp_proxy_port() {
+            return credentials::codex_secret_via_proxy(cred.oauth_account, force, port);
+        }
+    }
+    credentials::secret_from_omp(provider, cred.oauth_account, force)
 }
 
 mod antigravity;

@@ -1,7 +1,7 @@
 use super::*;
 
 #[cfg(any(windows, test))]
-mod proxy;
+pub(super) mod proxy;
 
 pub(super) async fn fetch(client: &reqwest::Client, cred: StoredCred) -> ProviderReport {
     // 只让 Codex 跟随 Windows 系统代理。额度、401 重试和重置卡共用本轮的连接。

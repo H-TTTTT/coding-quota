@@ -7,11 +7,65 @@ use super::super::http_client_builder;
 pub(super) fn system_client() -> Result<Option<reqwest::Client>, &'static str> {
     // Windows 环境变量名不区分大小写。显式配置交回共享客户端，保留 reqwest
     // 原有的环境代理、认证和 NO_PROXY 语义。HTTP_PROXY 不用于 HTTPS 请求。
-    let explicit = ["HTTPS_PROXY", "ALL_PROXY"]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
+    let explicit = explicit_proxy().is_some();
     let no_proxy = std::env::var("NO_PROXY").unwrap_or_default();
     client_for(explicit, &no_proxy, current_user_proxy)
+}
+
+#[cfg(windows)]
+fn explicit_proxy() -> Option<String> {
+    ["HTTPS_PROXY", "ALL_PROXY"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
+}
+
+/// OMP 续期使用 auth.openai.com，与额度请求的目标不同，需单独判断代理例外。
+#[cfg(windows)]
+pub(in crate::fetch) fn omp_proxy_port() -> Option<u16> {
+    let (servers, bypass) = match explicit_proxy() {
+        Some(proxy) => (proxy, String::new()),
+        None => current_user_proxy()?,
+    };
+    let no_proxy = std::env::var("NO_PROXY").unwrap_or_default();
+    local_http_port(https_server(&servers)?, &bypass, &no_proxy)
+}
+
+/// 只传本机 HTTP 代理的端口，不把原始代理地址、用户名或密码带进 WSL 命令行。
+fn local_http_port(server: &str, bypass: &str, no_proxy: &str) -> Option<u16> {
+    const AUTH_HOST: &str = "auth.openai.com";
+    for rule in bypass
+        .split(|c: char| c == ';' || c.is_whitespace())
+        .chain(no_proxy.split(','))
+    {
+        let rule = rule.trim().to_ascii_lowercase();
+        let rule = rule.strip_suffix(":443").unwrap_or(&rule);
+        let domain = rule.trim_start_matches("*.").trim_start_matches('.');
+        if rule == "*"
+            || AUTH_HOST == domain
+            || AUTH_HOST
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+        {
+            return None;
+        }
+    }
+    let url = if server.contains("://") {
+        reqwest::Url::parse(server)
+    } else {
+        reqwest::Url::parse(&format!("http://{server}"))
+    }
+    .ok()?;
+    if url.scheme() != "http"
+        || !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    url.port_or_known_default().filter(|&port| port != 0)
 }
 
 /// None 复用原客户端：没有系统代理时仍走默认路由（包括家庭软路由）。
@@ -124,6 +178,39 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn refresh_only_forwards_an_unauthenticated_loopback_http_port() {
+        for server in ["127.0.0.1:9001", "http://localhost:9001/", "[::1]:9001"] {
+            assert_eq!(
+                local_http_port(server, "<local>;*.example.org", ""),
+                Some(9001)
+            );
+        }
+        for server in [
+            "proxy.example.org:9001",
+            "https://localhost:9001",
+            "socks5://localhost:9001",
+            "http://test@localhost:9001",
+            "localhost:0",
+            "localhost:1234/path",
+        ] {
+            assert_eq!(local_http_port(server, "", ""), None);
+        }
+    }
+
+    #[test]
+    fn refresh_honors_auth_host_exclusions_independently_of_chatgpt() {
+        let proxy = "localhost:9002";
+        for rule in ["*", "*.openai.com", ".openai.com", "AUTH.OPENAI.COM:443"] {
+            assert_eq!(local_http_port(proxy, &format!("<local>;{rule}"), ""), None);
+            assert_eq!(
+                local_http_port(proxy, "", &format!("localhost,{rule}")),
+                None
+            );
+        }
+        assert_eq!(local_http_port(proxy, "chatgpt.com", "ai.com"), Some(9002));
     }
 
     #[test]

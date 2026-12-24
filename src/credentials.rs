@@ -1151,33 +1151,65 @@ pub fn secret_from_omp(
     oauth_account: Option<usize>,
     force_refresh: bool,
 ) -> Option<String> {
-    let mut cmd = hidden_command("omp");
-    cmd.stdin(std::process::Stdio::null());
-    cmd.arg("token").arg(provider);
+    run_omp_token(provider, oauth_account, force_refresh, None)
+}
+
+#[cfg(windows)]
+pub(crate) fn codex_secret_via_proxy(
+    oauth_account: Option<usize>,
+    force_refresh: bool,
+    port: u16,
+) -> Option<String> {
+    run_omp_token("openai-codex", oauth_account, force_refresh, Some(port))
+}
+
+fn run_omp_token(
+    provider: &str,
+    oauth_account: Option<usize>,
+    force_refresh: bool,
+    local_proxy_port: Option<u16>,
+) -> Option<String> {
+    let mut args = vec!["token".to_string(), provider.to_string()];
     if let Some(account) = oauth_account {
-        cmd.arg("--account").arg(account.to_string());
+        args.extend(["--account".to_string(), account.to_string()]);
     }
     if force_refresh {
-        cmd.arg("--force-refresh");
+        args.push("--force-refresh".to_string());
     }
-    if let Some(token) = token_from_output(cmd.output()) {
+    let mut cmd = hidden_command("omp");
+    if let Some(port) = local_proxy_port {
+        cmd.env("HTTPS_PROXY", format!("http://127.0.0.1:{port}"));
+    }
+    if let Some(token) =
+        token_from_output(cmd.args(&args).stdin(std::process::Stdio::null()).output())
+    {
         return Some(token);
     }
-    // Windows build: omp lives inside WSL and is not on the Windows PATH.
-    let mut shell = format!("\"$HOME/.bun/bin/omp\" token {provider}");
-    if let Some(account) = oauth_account {
-        shell.push_str(&format!(" --account {account}"));
+    // WSL 侧仍由原来的 OMP 负责读写和轮换；参数按 argv 传递，不拼进脚本。
+    let mut wsl = hidden_command("wsl.exe");
+    wsl.args(["-e", "sh", "-c"]);
+    if let Some(port) = local_proxy_port {
+        wsl.args([WSL_OMP_PROXY, "coding-quota"])
+            .arg(port.to_string());
+    } else {
+        wsl.args([r#"exec "$HOME/.bun/bin/omp" "$@""#, "coding-quota"]);
     }
-    if force_refresh {
-        shell.push_str(" --force-refresh");
-    }
-    token_from_output(
-        hidden_command("wsl.exe")
-            .args(["-e", "sh", "-c", &shell])
-            .stdin(std::process::Stdio::null())
-            .output(),
-    )
+    token_from_output(wsl.args(args).stdin(std::process::Stdio::null()).output())
 }
+
+// WSL NAT 中 127.0.0.1 是 Linux 自己；仅在确认 NAT 时才使用 eth0 的私有网关。
+// 镜像网络沿用本机回环，已有 WSL 代理优先。只在本次 OMP 子进程内生效。
+const WSL_OMP_PROXY: &str = r#"port=$1
+shift
+if [ -z "${HTTPS_PROXY:-}${https_proxy:-}${ALL_PROXY:-}${all_proxy:-}" ]; then
+    host=127.0.0.1
+    if [ "$(wslinfo --networking-mode 2>/dev/null)" = nat ]; then
+        host=$(ip -4 route show default dev eth0 | awk '$1=="default" && $2=="via" && $3 ~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/ {print $3; exit}')
+        [ -n "$host" ] || exit 1
+    fi
+    export HTTPS_PROXY="http://$host:$port" https_proxy="http://$host:$port"
+fi
+exec "$HOME/.bun/bin/omp" "$@""#;
 
 fn token_from_output(output: std::io::Result<std::process::Output>) -> Option<String> {
     let output = output.ok()?;
@@ -1249,6 +1281,58 @@ pub fn token_expiring(expires_ms: Option<i64>, token: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_wsl_proxy_uses_nat_host_only_for_nat_and_preserves_omp_args() {
+        // 用 shell 函数模拟网络模式和路由，用 printf 替代 OMP，不读取实际登录。
+        let probe = WSL_OMP_PROXY
+            .strip_suffix(r#"exec "$HOME/.bun/bin/omp" "$@""#)
+            .unwrap();
+        let script = format!(
+            r#"wslinfo() {{ echo "$MODE"; }}
+ip() {{ echo "default via $GATEWAY dev eth0"; }}
+{probe}printf '%s\n' "$HTTPS_PROXY" "$@""#
+        );
+        for (mode, gateway, existing, expected) in [
+            ("nat", "172.20.0.1", "", Some("http://172.20.0.1:9003")),
+            ("mirrored", "192.168.1.1", "", Some("http://127.0.0.1:9003")),
+            ("nat", "192.0.2.1", "", None),
+            (
+                "nat",
+                "172.20.0.1",
+                "http://localhost:8080",
+                Some("http://localhost:8080"),
+            ),
+        ] {
+            let out = Command::new("sh")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("MODE", mode)
+                .env("GATEWAY", gateway)
+                .env("HTTPS_PROXY", existing)
+                .args([
+                    "-c",
+                    &script,
+                    "coding-quota",
+                    "9003",
+                    "token",
+                    "openai-codex",
+                    "--account",
+                    "2",
+                    "--force-refresh",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.success(), expected.is_some());
+            if let Some(proxy) = expected {
+                assert_eq!(
+                    String::from_utf8(out.stdout).unwrap(),
+                    format!("{proxy}\ntoken\nopenai-codex\n--account\n2\n--force-refresh\n")
+                );
+            }
+        }
+    }
 
     #[test]
     fn sweep_removes_only_stale_database_copies() {
